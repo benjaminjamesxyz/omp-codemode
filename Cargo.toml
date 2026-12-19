@@ -2,7 +2,7 @@
 name = "omp-codemode"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Code Mode for omp: a Rust MCP server that runs model-written JavaScript against shell commands, files, and upstream MCP tools."
 license = "MIT"
 readme = "README.md"
