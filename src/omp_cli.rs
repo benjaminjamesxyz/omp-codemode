@@ -1,3 +1,17 @@
+// Code Mode MCP server for omp.
+// Copyright (C) 2026 Benjamin James
+//
+// This program is free software; you can redistribute it and/or modify it
+// under the terms of the GNU General Public License version 2 as published by
+// the Free Software Foundation.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+// more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program. If not, see <https://www.gnu.org/licenses/>.
 //! Helpers that run omp's own CLI tools (`omp read`, `omp grep`, `omp find`,
 //! `omp search`) from inside a Code Mode cell. Session-only tools such as
 //! `task`, `todo`, and `ask` need omp's live session and are not reachable

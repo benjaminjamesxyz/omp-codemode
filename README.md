@@ -225,3 +225,9 @@ cargo test
 - `src/mcp_client.rs` — connects upstream stdio and Streamable HTTP MCP servers and builds the tool catalog.
 - `src/config.rs` — config loading (omp native, Claude, Codex, and root MCP files plus the optional explicit file), enable/disable lists, self-entry skipping, and env expansion.
 - `src/sanitize.rs` — JavaScript identifier sanitizing.
+
+## License
+
+GNU General Public License version 2 only — the full text is in [LICENSE](LICENSE).
+
+Copyright (C) 2026 Benjamin James.
