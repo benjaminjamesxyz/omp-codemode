@@ -12,9 +12,18 @@ omp loads extensions only from TypeScript/JavaScript, so the Rust build runs as 
 
 The model can combine skills, shell, files, and MCP tools, loop and branch in one cell, and return only the final value, so raw tool output stays out of the model context. After the one entry in `.omp/mcp.json`, no other config change is needed: the server reads omp's own MCP and skill setup automatically.
 
-## Build
+## Install
 
 ```sh
+cargo install omp-codemode
+```
+
+The binary lands in `~/.cargo/bin/omp-codemode`. It needs no cmake or C toolchain: TLS uses rustls with the `ring` provider.
+
+To build from source instead:
+
+```sh
+git clone https://github.com/benjaminjamesxyz/omp-codemode
 cd omp-codemode
 cargo build --release
 ```
@@ -29,11 +38,13 @@ Add the server to your omp MCP config (`.omp/mcp.json` in the project, or the us
 {
   "mcpServers": {
     "codemode": {
-      "command": "/absolute/path/to/omp-codemode/target/release/omp-codemode"
+      "command": "/home/you/.cargo/bin/omp-codemode"
     }
   }
 }
 ```
+
+Use the absolute path of your installed binary (`~/.cargo/bin/omp-codemode` after `cargo install`, or `target/release/omp-codemode` from a source build).
 
 That is the only entry you need. The other MCP servers in the same file, your user-level MCP config, your skills, and shell commands are all available inside the cell automatically; the Code Mode entry itself is skipped as an upstream server.
 

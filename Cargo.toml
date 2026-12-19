@@ -6,6 +6,8 @@ rust-version = "1.88"
 description = "Code Mode for omp: a Rust MCP server that runs model-written JavaScript against shell commands, files, and upstream MCP tools."
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/benjaminjamesxyz/omp-codemode"
+documentation = "https://github.com/benjaminjamesxyz/omp-codemode#readme"
 keywords = ["mcp", "codemode", "omp", "quickjs", "agent"]
 categories = ["command-line-utilities", "development-tools"]
 
