@@ -396,9 +396,17 @@ fn discovers_agent_plugin_standard_packages() {
     assert!(!names.contains(&"acme-tools/extra"), "names: {names:?}");
     assert!(!names.contains(&"acme-tools/notes"), "names: {names:?}");
     // The legacy Claude provider must not load the standard package again.
+    // Compare canonical paths: on macOS the temp dir is behind a symlink
+    // (/var -> /private/var), so the scanned path and the path built here
+    // differ even though they point at the same file.
+    let plugin_root = fs::canonicalize(&plugin).unwrap();
     let from_plugin = skills
         .iter()
-        .filter(|skill| skill.file_path.starts_with(&plugin))
+        .filter(|skill| {
+            fs::canonicalize(&skill.file_path)
+                .map(|path| path.starts_with(&plugin_root))
+                .unwrap_or(false)
+        })
         .count();
     assert_eq!(from_plugin, 1, "names: {names:?}");
     let _ = fs::remove_dir_all(&dir);
