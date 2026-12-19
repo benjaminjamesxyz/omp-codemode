@@ -1,6 +1,6 @@
 # omp-codemode (Rust)
 
-Code Mode for the [omp](https://github.com/can1357/oh-my-pi) coding agent, written in Rust (stable 1.100.1).
+Code Mode for the [omp](https://github.com/can1357/oh-my-pi) coding agent, written in Rust (MSRV 1.89, tested on stable 1.100.1).
 
 omp loads extensions only from TypeScript/JavaScript, so the Rust build runs as a **standalone MCP server** that omp starts from its MCP config. The server exposes one tool, `codemode` (omp shows it as `mcp__codemode_codemode`). The model writes one JavaScript async function per call; the server runs it in an embedded QuickJS sandbox and gives that code access to:
 
