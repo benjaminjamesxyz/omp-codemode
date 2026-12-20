@@ -20,7 +20,7 @@ use std::{
 use anyhow::Result;
 use omp_codemode::{
     config,
-    host::HostContext,
+    host::{self, HostContext},
     mcp_client::{self, redact_url_secrets},
     server::CodemodeServer,
 };
@@ -157,6 +157,7 @@ async fn main() -> Result<()> {
         catalog,
         handle: tokio::runtime::Handle::current(),
         max_output_chars: 60_000,
+        max_result_chars: host::max_result_chars(),
     });
     let server = CodemodeServer::new(host);
 

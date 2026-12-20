@@ -22,6 +22,7 @@ fn make_host(cwd: std::path::PathBuf) -> Arc<HostContext> {
         catalog: Arc::new(Catalog::empty()),
         handle: tokio::runtime::Handle::current(),
         max_output_chars: 60_000,
+        max_result_chars: omp_codemode::host::DEFAULT_MAX_RESULT_CHARS,
     })
 }
 
@@ -423,4 +424,21 @@ async fn bounds_large_shell_and_file_output() {
         "file length was {file_len}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clips_a_large_cell_result() {
+    let host = make_host(std::env::current_dir().unwrap());
+    let output = run(r#"async () => "x".repeat(100_000)"#, host)
+        .await
+        .unwrap();
+    assert!(
+        output.chars().count() < 17_000,
+        "result was not clipped to the cap: {} chars",
+        output.chars().count()
+    );
+    assert!(
+        output.contains("truncated"),
+        "clipped result should say so: {output}"
+    );
 }

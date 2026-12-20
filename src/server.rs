@@ -38,7 +38,7 @@ fn max_concurrent_cells() -> usize {
         .unwrap_or(DEFAULT_MAX_CONCURRENT_CELLS)
 }
 
-pub const TOOL_DESCRIPTION: &str = r#"Code Mode for omp. Use this single tool for tool work. Write ONE JavaScript async arrow function in `code` that calls connectors, loops or filters results, and returns only the final value. The function runs in an embedded QuickJS sandbox (fresh state per call, ES2023, no Node APIs or direct network).
+pub const TOOL_DESCRIPTION: &str = r#"Call as `mcp__codemode_codemode -j '{"code":"async () => { ... }"}'`. Code Mode for omp: use this single tool for tool work. Write ONE JavaScript async arrow function in `code` that calls connectors, loops or filters results, and returns only the final value. The function runs in an embedded QuickJS sandbox (fresh state per call, ES2023, no Node APIs or direct network).
 
 Example:
 ```js
@@ -58,7 +58,7 @@ Available inside the cell:
 - `console.log(...)` and `print(...)` capture text into the returned output. The function's returned value is printed as text or pretty JSON.
 
 Rules:
-- Put the whole plan in one function: use loops and branches, keep intermediate data in code, and return a small final value.
+- Put the whole plan in one function: use loops and branches, keep intermediate data in code, and return a small final value. The result is clipped at 16000 characters, so return a summary, not raw payloads.
 - `code` must be one function (`async () => { ... }`) or a body with `return`.
 - Pass `timeout_ms` for slow work. The default is 30000 ms; the maximum is 600000 ms.
 - MCP tools and helpers throw JavaScript errors on failure; catch them in code if you want to handle the failure."#;

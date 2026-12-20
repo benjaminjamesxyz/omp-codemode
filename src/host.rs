@@ -25,6 +25,22 @@ use serde_json::{Map, Value, json};
 
 use crate::mcp_client::Catalog;
 
+/// Default cap on the characters one cell may hand back to the model. A cell
+/// can read a large file or fetch a large API payload, but the value it
+/// returns should stay small enough to keep the model's context cheap.
+pub const DEFAULT_MAX_RESULT_CHARS: usize = 16_000;
+
+/// Reads the cap from `OMP_CODEMODE_MAX_RESULT_CHARS`, falling back to
+/// [`DEFAULT_MAX_RESULT_CHARS`].
+pub fn max_result_chars() -> usize {
+    std::env::var("OMP_CODEMODE_MAX_RESULT_CHARS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value >= 200)
+        .map(|value| value.min(600_000))
+        .unwrap_or(DEFAULT_MAX_RESULT_CHARS)
+}
+
 /// Host-side capabilities available to the JavaScript sandbox.
 pub struct HostContext {
     /// Working directory for relative paths and `sh` commands.
@@ -34,6 +50,11 @@ pub struct HostContext {
     pub handle: tokio::runtime::Handle,
     /// Maximum characters returned for one output stream or file.
     pub max_output_chars: usize,
+    /// Maximum characters returned to the model for one whole cell (logs plus
+    /// return value). Lower than `max_output_chars` on purpose: a cell may read
+    /// a large file or a large API payload, but what it hands back should stay
+    /// small enough to keep the model's context cheap.
+    pub max_result_chars: usize,
 }
 
 const BUILTINS: &[(&str, &str)] = &[

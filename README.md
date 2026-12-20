@@ -186,7 +186,8 @@ The cell runs with the same permissions as the omp process. It is not a sandbox 
 - Modern JavaScript as shipped by quickjs-ng (ES2023 features such as `Object.groupBy` and `Promise.withResolvers` work): no Node APIs, no `fetch`, no direct network access (use `sh` or MCP tools for network work).
 - Memory limit 128 MiB, stack limit 1 MiB.
 - Default time duration `timeout_ms`: 30000; range 100–600000 ms. Infinite loops are interrupted. The timeout also fires when the code waits on an async promise that never settles.
-- Output is truncated at 60000 characters per stream, file, and total call result. `sh` output and `read` store at most 240000 bytes (4 bytes per character limit); extra output is read and discarded, and the text ends with a truncation marker.
+- One call returns at most 16000 characters to the model (logs plus return value); set `OMP_CODEMODE_MAX_RESULT_CHARS` (200–600000) to change it. A cell can still read a large file or a large API payload — it just cannot hand all of it back.
+- Output inside a cell is truncated at 60000 characters per stream and per file. `sh` output and `read` store at most 240000 bytes (4 bytes per character limit); extra output is read and discarded, and the text ends with a truncation marker.
 - `console.log` and `print` keep at most 2000 lines and 1 MiB of text per cell. More output is dropped.
 - A timed-out `sh` command kills its whole process group and stops waiting for output after 500 ms.
 - Upstream MCP tool calls default to a 120000 ms timeout. Upstream servers connect in parallel at startup, with a 10 s initialize timeout and a 20 s `tools/list` timeout each. The server starts answering MCP requests after this connection phase ends, so a hanging upstream can delay startup by up to 10 s (or up to 30 s if it answers initialize but hangs on `tools/list`).

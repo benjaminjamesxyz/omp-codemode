@@ -444,8 +444,8 @@ pub fn run_cell(raw_code: &str, timeout_ms: u64, host: Arc<HostContext>) -> Resu
         output.push_str("(no output)");
     }
     let total = output.chars().count();
-    if total > host.max_output_chars {
-        let clipped: String = output.chars().take(host.max_output_chars).collect();
+    if total > host.max_result_chars {
+        let clipped: String = output.chars().take(host.max_result_chars).collect();
         return Ok(format!("{clipped}\n… [truncated, {total} chars total]"));
     }
     Ok(output)
