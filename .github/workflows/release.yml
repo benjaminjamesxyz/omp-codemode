@@ -170,6 +170,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - name: Compute next version
         id: next
         run: |
@@ -186,6 +188,7 @@ jobs:
       - name: Create version-bump pull request
         uses: peter-evans/create-pull-request@v7
         with:
+          base: main
           branch: release/bump-${{ steps.next.outputs.version }}
           title: "chore: bump to ${{ steps.next.outputs.version }}"
           body: Version bump after releasing v${{ needs.check-version.outputs.version }}. Merge before the next release.
