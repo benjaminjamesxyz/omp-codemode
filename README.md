@@ -14,7 +14,7 @@ omp loads extensions only from TypeScript/JavaScript, so the Rust build runs as 
 - every tool from the stdio and HTTP (streamable HTTP) MCP servers already configured for omp, as JavaScript namespaces,
 - omp's own CLI tools (`omp.read`, `omp.grep`, `omp.find`, `omp.webSearch`).
 
-The model can combine skills, shell, files, and MCP tools, loop and branch in one cell, and return only the final value, so raw tool output stays out of the model context. After the one entry in `.omp/mcp.json`, no other config change is needed: the server reads omp's own MCP and skill setup automatically.
+The model can combine skills, shell, files, and MCP tools, loop and branch in one cell, and return only the final value, so raw tool output stays out of the model context. This also saves tokens: the model sees one small tool definition instead of every upstream tool schema, and gets one small result instead of every raw tool output. After the one entry in `.omp/mcp.json`, no other config change is needed: the server reads omp's own MCP and skill setup automatically.
 
 ## Install
 
@@ -147,7 +147,25 @@ Inside the cell:
 | `await <namespace>.<method>(args)` | Upstream MCP tool result (structured content, text, or throws on error). |
 | `console.log(...)`, `print(...)` | Captured into the returned output. |
 
-The returned value is printed as plain text or pretty JSON. Thrown JavaScript errors are returned as MCP tool errors (`isError: true`) with the message and stack.
+The returned value is printed as plain text or compact JSON. Thrown JavaScript errors are returned as MCP tool errors (`isError: true`) with the message and stack.
+
+Independent calls run at the same time. `sh`, upstream MCP methods, and `omp.*` return promises that start work as soon as they are called, so `await Promise.all([sh("a"), sh("b")])` runs both at once. The other helpers (`read`, `write`, `list`, `search`, `describe`, `namespaces`, `upstreamErrors`, `skills`) finish before they return.
+
+Use `Promise.all` only for calls that do not depend on each other and do not write the same files or state. Calls that need another call's result, or must happen in a set order, stay as separate `await` lines; they run one after another.
+
+```js
+async () => {
+  // independent: all three run at the same time
+  const [issues, users, log] = await Promise.all([
+    github.list_issues({ repo: "acme/web" }),
+    slack.list_users({}),
+    sh("git log -5 --oneline"),
+  ]);
+  // dependent: the commit message needs the issue title
+  const title = issues[0].title;
+  return await sh(`git commit -m ${JSON.stringify(title)}`);
+}
+```
 
 ## Skills
 
@@ -182,14 +200,18 @@ The cell runs with the same permissions as the omp process. It is not a sandbox 
 ## Limits
 
 - At most 4 cells run at the same time (set `OMP_CODEMODE_MAX_CONCURRENT`, 1 to 64, to change it). Extra calls wait for a free slot.
+- At most one host call per CPU core runs at the same time across all cells (shell commands, upstream MCP calls, `omp.*`), with a minimum of 4 and a maximum of 64. The core count is read from the machine at runtime; the minimum of 4 keeps parallel I/O calls moving on small machines.
+- Host calls are async tasks, not threads: a call holds a slot only while it runs a process or waits on the network. A chain of dependent calls starts each call after the previous one finishes, so the chain holds one slot at a time. When all slots are busy, a scheduler queues the calls: calls the cell is waiting on go before queued batch calls, cells take turns so one large `Promise.all` cannot starve another cell, and calls inside one cell keep their start order.
 - Fresh QuickJS runtime per call: no state carries over between calls.
 - Modern JavaScript as shipped by quickjs-ng (ES2023 features such as `Object.groupBy` and `Promise.withResolvers` work): no Node APIs, no `fetch`, no direct network access (use `sh` or MCP tools for network work).
 - Memory limit 128 MiB, stack limit 1 MiB.
 - Default time duration `timeout_ms`: 30000; range 100–600000 ms. Infinite loops are interrupted. The timeout also fires when the code waits on an async promise that never settles.
-- One call returns at most 16000 characters to the model (logs plus return value); set `OMP_CODEMODE_MAX_RESULT_CHARS` (200–600000) to change it. A cell can still read a large file or a large API payload — it just cannot hand all of it back.
+- One call returns at most 8000 characters to the model (logs plus return value); set `OMP_CODEMODE_MAX_RESULT_CHARS` (200–600000) to change it. A cell can still read a large file or a large API payload — it just cannot hand all of it back.
 - Output inside a cell is truncated at 60000 characters per stream and per file. `sh` output and `read` store at most 240000 bytes (4 bytes per character limit); extra output is read and discarded, and the text ends with a truncation marker.
 - `console.log` and `print` keep at most 2000 lines and 1 MiB of text per cell. More output is dropped.
 - A timed-out `sh` command kills its whole process group and stops waiting for output after 500 ms.
+- A JavaScript error is clipped to the same limit as a normal result (8000 characters by default), so a thrown string or long stack trace cannot flood the model's context.
+- When a cell ends or times out, host calls it started and did not wait for are stopped. A stopped `sh` command or `omp.*` call kills its whole process group; an upstream MCP request is cancelled. Its result is dropped.
 - Upstream MCP tool calls default to a 120000 ms timeout. Upstream servers connect in parallel at startup, with a 10 s initialize timeout and a 20 s `tools/list` timeout each. The server starts answering MCP requests after this connection phase ends, so a hanging upstream can delay startup by up to 10 s (or up to 30 s if it answers initialize but hangs on `tools/list`).
 - No built-in shell restriction: `sh` runs with the same permissions as the omp process.
 - Remote MCP servers must use Streamable HTTP (`type: "http"`); legacy `type: "sse"` and OAuth flows are not supported.
@@ -212,8 +234,8 @@ Logs go to stderr only; stdout is the MCP stdio protocol.
 cargo test
 ```
 
-- Unit tests cover name sanitizing, config/env expansion, code fence stripping, function-vs-body detection, and skill discovery/frontmatter parsing.
-- Integration tests (`tests/run_cell.rs`) run real cells: shell, files, skills, discovery, errors, timeouts, and one cell that chains several commands, a loop, and file helpers.
+- Unit tests cover name sanitizing, config/env expansion, code fence stripping, function-vs-body detection, skill discovery/frontmatter parsing, parallel calls against a slow in-process MCP echo server (parallel `Promise.all`, mixed upstream and shell calls, and the per-core host-call cap), and scheduler fairness (critical calls first, cell turn-taking, slot limit).
+- Integration tests (`tests/run_cell.rs`) run real cells: shell, files, skills, discovery, errors, timeouts, parallel `Promise.all` calls, the host-call cap, scheduler sharing between two cells, error clipping, cancellation of pending shell calls on timeout, and one cell that chains several commands, a loop, and file helpers.
 - `tests/redact_logs.rs` runs the server as a child process and checks that URL secrets never reach stderr.
 
 ## Layout

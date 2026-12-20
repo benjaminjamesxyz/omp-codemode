@@ -15,20 +15,25 @@
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
 };
 
 use rmcp::model::CallToolRequestParams;
 use serde_json::{Map, Value, json};
 
-use crate::mcp_client::Catalog;
+use crate::{mcp_client::Catalog, scheduler::HostScheduler};
 
 /// Default cap on the characters one cell may hand back to the model. A cell
 /// can read a large file or fetch a large API payload, but the value it
 /// returns should stay small enough to keep the model's context cheap.
-pub const DEFAULT_MAX_RESULT_CHARS: usize = 16_000;
+pub const DEFAULT_MAX_RESULT_CHARS: usize = 8_000;
 
 /// Reads the cap from `OMP_CODEMODE_MAX_RESULT_CHARS`, falling back to
 /// [`DEFAULT_MAX_RESULT_CHARS`].
@@ -46,7 +51,7 @@ pub struct HostContext {
     /// Working directory for relative paths and `sh` commands.
     pub cwd: PathBuf,
     pub catalog: Arc<Catalog>,
-    /// Tokio runtime handle used for upstream MCP calls.
+    /// Tokio runtime handle used to spawn async host calls and MCP requests.
     pub handle: tokio::runtime::Handle,
     /// Maximum characters returned for one output stream or file.
     pub max_output_chars: usize,
@@ -55,6 +60,8 @@ pub struct HostContext {
     /// a large file or a large API payload, but what it hands back should stay
     /// small enough to keep the model's context cheap.
     pub max_result_chars: usize,
+    /// Shares host-call slots between all cells of this server.
+    pub scheduler: Arc<HostScheduler>,
 }
 
 const BUILTINS: &[(&str, &str)] = &[
@@ -112,41 +119,63 @@ const BUILTINS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Runs one host action for the JS bridge and returns a JSON envelope:
+/// Runs one fast host action on the cell thread and returns a JSON envelope:
 /// `{"ok": true, "value": ...}` or `{"ok": false, "error": "..."}`.
 pub fn dispatch(action: &str, payload: &str, host: &HostContext) -> String {
-    let payload: Value = if payload.trim().is_empty() {
-        Value::Null
-    } else {
-        match serde_json::from_str(payload) {
-            Ok(value) => value,
-            Err(error) => return error_envelope(format!("invalid host payload: {error}")),
-        }
+    let payload = match parse_payload(payload) {
+        Ok(value) => value,
+        Err(error) => return error_envelope(error),
     };
     let result = match action {
-        "sh" => run_shell(host, &payload),
         "read" => read_file(host, &payload),
         "write" => write_file(host, &payload),
         "list" => list_dir(host, &payload),
-        "mcp" => call_mcp_tool(host, &payload),
         "search" => search(host, &payload),
         "describe" => describe(host, &payload),
         "namespaces" => Ok(namespaces(host)),
         "upstream_errors" => Ok(json!(host.catalog.errors)),
         "skills" => Ok(skills_list(host)),
+        other => Err(format!("unknown host action `{other}`")),
+    };
+    envelope(result)
+}
+
+/// Runs one slow host action (shell command, upstream MCP call, omp CLI) as a
+/// tokio task. Waiting happens with timers and async I/O, so no thread sits
+/// blocked on the call.
+pub async fn dispatch_async(action: &str, payload: &str, host: &HostContext) -> String {
+    let payload = match parse_payload(payload) {
+        Ok(value) => value,
+        Err(error) => return error_envelope(error),
+    };
+    let result = match action {
+        "sh" => run_shell(host, &payload).await,
+        "mcp" => call_mcp_tool(host, &payload).await,
         "omp_read" | "omp_grep" | "omp_find" | "omp_search" => {
             crate::omp_cli::run(&host.cwd, action, &payload, host.max_output_chars, 60_000)
+                .await
                 .map(Value::String)
         }
         other => Err(format!("unknown host action `{other}`")),
     };
+    envelope(result)
+}
+
+fn parse_payload(payload: &str) -> Result<Value, String> {
+    if payload.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(payload).map_err(|error| format!("invalid host payload: {error}"))
+}
+
+fn envelope(result: Result<Value, String>) -> String {
     match result {
         Ok(value) => json!({ "ok": true, "value": value }).to_string(),
         Err(error) => error_envelope(error),
     }
 }
 
-fn error_envelope(error: String) -> String {
+pub(crate) fn error_envelope(error: String) -> String {
     json!({ "ok": false, "error": error }).to_string()
 }
 
@@ -193,7 +222,7 @@ fn shell_command(command: &str) -> Command {
     }
 }
 
-fn run_shell(host: &HostContext, payload: &Value) -> Result<Value, String> {
+async fn run_shell(host: &HostContext, payload: &Value) -> Result<Value, String> {
     let command = payload_str(payload, "command")
         .ok_or_else(|| "sh: `command` must be a string".to_string())?;
     let cwd = payload_str(payload, "cwd")
@@ -206,42 +235,77 @@ fn run_shell(host: &HostContext, payload: &Value) -> Result<Value, String> {
         .clamp(1, 600_000);
 
     let mut cmd = shell_command(command);
-    cmd.current_dir(&cwd)
-        .stdin(Stdio::null())
+    cmd.current_dir(&cwd);
+    let output = run_process(cmd, timeout_ms, host.max_output_chars)
+        .await
+        .map_err(|error| match error {
+            ProcessError::Spawn(error) => format!("sh: failed to start `{command}`: {error}"),
+            ProcessError::Wait(error) => format!("sh: wait failed: {error}"),
+        })?;
+
+    let Some(status) = output.status else {
+        return Err(format!(
+            "sh: command timed out after {timeout_ms} ms\nstdout:\n{}\nstderr:\n{}",
+            truncate(&output.stdout, host.max_output_chars),
+            truncate(&output.stderr, host.max_output_chars)
+        ));
+    };
+
+    Ok(json!({
+        "exitCode": status.code().unwrap_or(-1),
+        "stdout": truncate(&output.stdout, host.max_output_chars),
+        "stderr": truncate(&output.stderr, host.max_output_chars),
+    }))
+}
+
+/// Result of one child command started by [`run_process`].
+pub(crate) struct ProcessOutput {
+    /// Exit status, or `None` when the timeout fired.
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Why [`run_process`] failed before producing a result.
+pub(crate) enum ProcessError {
+    Spawn(std::io::Error),
+    Wait(std::io::Error),
+}
+
+/// Runs `cmd` with piped output, a timeout, and process-group cleanup. On
+/// timeout the whole process group is killed and `status` is `None`. Dropping
+/// the future early also kills the process group, so an aborted cell does not
+/// leave commands behind.
+pub(crate) async fn run_process(
+    mut cmd: Command,
+    timeout_ms: u64,
+    max_output_chars: usize,
+) -> Result<ProcessOutput, ProcessError> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     isolate_process_group(&mut cmd);
+    let mut child = cmd.spawn().map_err(ProcessError::Spawn)?;
+    let mut guard = ProcessGroupGuard::new(&child);
+    let limit = output_byte_limit(max_output_chars);
+    let stdout_task = tokio::spawn(read_pipe_async(child.stdout.take(), limit));
+    let stderr_task = tokio::spawn(read_pipe_async(child.stderr.take(), limit));
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| format!("sh: failed to start `{command}`: {error}"))?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let limit = output_byte_limit(host.max_output_chars);
-    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
-    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = stdout_tx.send(read_pipe(stdout_pipe, limit));
-    });
-    std::thread::spawn(move || {
-        let _ = stderr_tx.send(read_pipe(stderr_pipe, limit));
-    });
-
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    kill_process_tree(&mut child);
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(error) => {
-                kill_process_tree(&mut child);
-                return Err(format!("sh: wait failed: {error}"));
-            }
+    let status = match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+        Ok(Ok(status)) => {
+            guard.disarm();
+            Some(status)
+        }
+        Ok(Err(error)) => {
+            guard.disarm();
+            kill_process_tree(&mut child).await;
+            return Err(ProcessError::Wait(error));
+        }
+        Err(_) => {
+            guard.disarm();
+            kill_process_tree(&mut child).await;
+            None
         }
     };
 
@@ -252,22 +316,55 @@ fn run_shell(host: &HostContext, payload: &Value) -> Result<Value, String> {
     } else {
         Duration::from_millis(500)
     };
-    let stdout = stdout_rx.recv_timeout(drain_timeout).unwrap_or_default();
-    let stderr = stderr_rx.recv_timeout(drain_timeout).unwrap_or_default();
+    let stdout = drain_pipe_task(stdout_task, drain_timeout).await;
+    let stderr = drain_pipe_task(stderr_task, drain_timeout).await;
+    Ok(ProcessOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
-    let Some(status) = status else {
-        return Err(format!(
-            "sh: command timed out after {timeout_ms} ms\nstdout:\n{}\nstderr:\n{}",
-            truncate(&stdout, host.max_output_chars),
-            truncate(&stderr, host.max_output_chars)
-        ));
-    };
+/// Kills the process group on drop unless disarmed, so a cancelled host call
+/// does not leave its command running.
+struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pid: Option<i32>,
+}
 
-    Ok(json!({
-        "exitCode": status.code().unwrap_or(-1),
-        "stdout": truncate(&stdout, host.max_output_chars),
-        "stderr": truncate(&stderr, host.max_output_chars),
-    }))
+impl ProcessGroupGuard {
+    fn new(child: &tokio::process::Child) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                pid: child.id().and_then(|pid| i32::try_from(pid).ok()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pid = None;
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            // A negative pid targets the process group from isolate_process_group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 /// Byte limit for one captured output stream: four bytes per output character,
@@ -284,7 +381,10 @@ pub(crate) fn truncation_marker(max_bytes: usize) -> String {
 /// Reads a pipe into memory but stores at most `max_bytes` bytes. The rest is
 /// read and discarded so the child never blocks on a full pipe. When the limit
 /// is hit, a truncation marker is appended so the reader can see the cut.
-pub(crate) fn read_pipe(pipe: Option<impl Read>, max_bytes: usize) -> String {
+pub(crate) async fn read_pipe_async(
+    pipe: Option<impl AsyncRead + Unpin>,
+    max_bytes: usize,
+) -> String {
     let Some(mut pipe) = pipe else {
         return String::new();
     };
@@ -292,7 +392,7 @@ pub(crate) fn read_pipe(pipe: Option<impl Read>, max_bytes: usize) -> String {
     let mut truncated = false;
     let mut buffer = [0u8; 8192];
     loop {
-        match pipe.read(&mut buffer) {
+        match pipe.read(&mut buffer).await {
             Ok(0) => break,
             Ok(read) => {
                 if stored.len() < max_bytes {
@@ -317,12 +417,22 @@ pub(crate) fn read_pipe(pipe: Option<impl Read>, max_bytes: usize) -> String {
     text
 }
 
+/// Waits for a pipe reader task, giving up after `timeout`.
+pub(crate) async fn drain_pipe_task(
+    task: tokio::task::JoinHandle<String>,
+    timeout: Duration,
+) -> String {
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(text)) => text,
+        _ => String::new(),
+    }
+}
+
 /// Starts a command in its own process group so timeout cleanup can kill the
 /// shell and the commands it started.
 pub(crate) fn isolate_process_group(cmd: &mut Command) {
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
     #[cfg(not(unix))]
@@ -331,19 +441,19 @@ pub(crate) fn isolate_process_group(cmd: &mut Command) {
     }
 }
 
-/// Kills a child and, on Unix, its whole process group.
-pub(crate) fn kill_process_tree(child: &mut std::process::Child) {
+/// Kills a child and, on Unix, its whole process group, then reaps it.
+pub(crate) async fn kill_process_tree(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     {
-        if let Ok(pid) = i32::try_from(child.id()) {
+        if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
             // A negative pid targets the process group from isolate_process_group.
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
 }
 
 /// Resolves a `read`/`list` path. `skill://<name>[/<path>]` URIs point into
@@ -433,7 +543,7 @@ fn list_dir(host: &HostContext, payload: &Value) -> Result<Value, String> {
     Ok(Value::Array(items))
 }
 
-fn call_mcp_tool(host: &HostContext, payload: &Value) -> Result<Value, String> {
+async fn call_mcp_tool(host: &HostContext, payload: &Value) -> Result<Value, String> {
     let namespace = payload_str(payload, "namespace")
         .ok_or_else(|| "mcp: `namespace` must be a string".to_string())?;
     let method = payload_str(payload, "method")
@@ -476,11 +586,8 @@ fn call_mcp_tool(host: &HostContext, payload: &Value) -> Result<Value, String> {
     let peer = server.peer.clone();
     let request = CallToolRequestParams::new(name).with_arguments(arguments);
 
-    let response = host
-        .handle
-        .block_on(async move {
-            tokio::time::timeout(Duration::from_millis(timeout_ms), peer.call_tool(request)).await
-        })
+    let response = tokio::time::timeout(Duration::from_millis(timeout_ms), peer.call_tool(request))
+        .await
         .map_err(|_| format!("MCP tool `{namespace}.{method}` timed out after {timeout_ms} ms"))?
         .map_err(|error| format!("MCP tool `{namespace}.{method}` failed: {error}"))?;
 
@@ -610,7 +717,11 @@ fn skills_list(host: &HostContext) -> Value {
             .into_iter()
             .map(|skill| {
                 let description = if skill.description.chars().count() > MAX_DESCRIPTION_CHARS {
-                    let head: String = skill.description.chars().take(MAX_DESCRIPTION_CHARS - 1).collect();
+                    let head: String = skill
+                        .description
+                        .chars()
+                        .take(MAX_DESCRIPTION_CHARS - 1)
+                        .collect();
                     format!("{head}…")
                 } else {
                     skill.description.clone()
@@ -639,16 +750,15 @@ fn namespaces(host: &HostContext) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_pipe, truncation_marker};
-    use std::io::Cursor;
+    use super::{read_pipe_async, truncation_marker};
 
-    #[test]
-    fn read_pipe_adds_truncation_marker() {
+    #[tokio::test]
+    async fn read_pipe_adds_truncation_marker() {
         let data = vec![b'x'; 100];
-        let text = read_pipe(Some(Cursor::new(data.clone())), 10);
+        let text = read_pipe_async(Some(data.as_slice()), 10).await;
         assert!(text.starts_with("xxxxxxxxxx"), "text was: {text}");
         assert!(text.ends_with(&truncation_marker(10)), "text was: {text}");
-        let full = read_pipe(Some(Cursor::new(data)), 100);
+        let full = read_pipe_async(Some(data.as_slice()), 100).await;
         assert_eq!(full.len(), 100);
         assert!(!full.contains("truncated"));
     }

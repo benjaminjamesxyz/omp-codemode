@@ -15,7 +15,8 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -28,6 +29,9 @@ use crate::host::HostContext;
 const MAX_LOG_LINES: usize = 2000;
 const MAX_LOG_BYTES: usize = 1024 * 1024;
 
+/// Gives each cell a unique id for the host-call scheduler.
+static NEXT_CELL_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Default)]
 struct ExecState {
     result: Option<String>,
@@ -35,6 +39,12 @@ struct ExecState {
     logs: Vec<String>,
     log_bytes: usize,
     done: bool,
+}
+
+/// One finished async host call, sent back to the cell thread.
+struct HostCompletion {
+    id: u32,
+    envelope: String,
 }
 
 fn truncate_to_bytes(text: &str, max_bytes: usize) -> &str {
@@ -182,7 +192,7 @@ pub fn build_prelude(host: &HostContext) -> String {
     if (value === undefined) return undefined;
     if (typeof value === "string") return value;
     try {
-      const text = JSON.stringify(value, null, 2);
+      const text = JSON.stringify(value);
       return text === undefined ? String(value) : text;
     } catch {
       return String(value);
@@ -195,7 +205,38 @@ pub fn build_prelude(host: &HostContext) -> String {
     if (!envelope.ok) throw new Error(envelope.error || "host call failed");
     return envelope.value;
   };
-  globalThis.sh = (command, options) => host("sh", Object.assign({ command: String(command) }, options || {}));
+  let __omp_seq = 0;
+  const __omp_pending = new Map();
+  const hostAsync = (action, payload) => new Promise((resolve, reject) => {
+    const id = ++__omp_seq;
+    // With no other pending call, the cell is waiting on this one.
+    const critical = __omp_pending.size === 0;
+    __omp_pending.set(id, { resolve, reject });
+    try {
+      __omp_host_start(id, action, JSON.stringify(payload === undefined ? {} : payload), critical);
+    } catch (error) {
+      __omp_pending.delete(id);
+      reject(error);
+    }
+  });
+  globalThis.__omp_settle = (id, raw) => {
+    const entry = __omp_pending.get(id);
+    if (!entry) return;
+    __omp_pending.delete(id);
+    let envelope;
+    try {
+      envelope = JSON.parse(raw);
+    } catch (error) {
+      entry.reject(error);
+      return;
+    }
+    if (!envelope.ok) {
+      entry.reject(new Error(envelope.error || "host call failed"));
+      return;
+    }
+    entry.resolve(envelope.value);
+  };
+  globalThis.sh = (command, options) => hostAsync("sh", Object.assign({ command: String(command) }, options || {}));
   globalThis.read = (path) => host("read", { path: String(path) });
   globalThis.write = (path, content) => host("write", { path: String(path), content: String(content) });
   globalThis.list = (path) => host("list", { path: String(path === undefined ? "." : path) });
@@ -205,10 +246,10 @@ pub fn build_prelude(host: &HostContext) -> String {
   globalThis.upstreamErrors = () => host("upstream_errors", {});
   globalThis.skills = () => host("skills", {});
   globalThis.omp = Object.freeze({
-    read: (path) => host("omp_read", { path: String(path) }),
-    grep: (pattern, options) => host("omp_grep", Object.assign({ pattern: String(pattern) }, options || {})),
-    find: (query, options) => host("omp_find", Object.assign({ query: String(query) }, options || {})),
-    webSearch: (query, options) => host("omp_search", Object.assign({ query: String(query) }, options || {})),
+    read: (path) => hostAsync("omp_read", { path: String(path) }),
+    grep: (pattern, options) => hostAsync("omp_grep", Object.assign({ pattern: String(pattern) }, options || {})),
+    find: (query, options) => hostAsync("omp_find", Object.assign({ query: String(query) }, options || {})),
+    webSearch: (query, options) => hostAsync("omp_search", Object.assign({ query: String(query) }, options || {})),
   });
   const log = (...args) => __omp_log(args.map((arg) => {
     const text = __serialize(arg);
@@ -226,7 +267,7 @@ pub fn build_prelude(host: &HostContext) -> String {
         ));
         for tool in &server.tools {
             js.push_str(&format!(
-                "    {}: (args) => host(\"mcp\", {{ namespace: {}, method: {}, args: args === undefined ? {{}} : args }}),\n",
+                "    {}: (args) => hostAsync(\"mcp\", {{ namespace: {}, method: {}, args: args === undefined ? {{}} : args }}),\n",
                 serde_json::to_string(&tool.method).unwrap_or_else(|_| "\"\"".to_string()),
                 serde_json::to_string(&server.namespace).unwrap_or_else(|_| "\"\"".to_string()),
                 serde_json::to_string(&tool.method).unwrap_or_else(|_| "\"\"".to_string()),
@@ -291,12 +332,35 @@ fn describe_js_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
     }
 }
 
+fn describe_job_error(ctx: &Ctx<'_>, error: &rquickjs::JobError) -> String {
+    match error.into_value(ctx) {
+        Ok(value) => {
+            let message = value
+                .as_exception()
+                .and_then(|exception| exception.message())
+                .or_else(|| value.as_string().and_then(|text| text.to_string().ok()))
+                .unwrap_or_else(|| "unhandled promise rejection".to_string());
+            format!("JavaScript error: {message}")
+        }
+        Err(_) => "JavaScript error: unhandled promise rejection".to_string(),
+    }
+}
+
 /// Runs one Code Mode call in a fresh QuickJS runtime and returns its output.
 ///
 /// The model code may be an async arrow function (`async () => { ... }`) or a
 /// statement body with `return`.
 pub fn run_cell(raw_code: &str, timeout_ms: u64, host: Arc<HostContext>) -> Result<String, String> {
-    let script = build_script(raw_code, &host)?;
+    let cap = host.max_result_chars;
+    run_cell_inner(raw_code, timeout_ms, &host).map_err(|error| crate::host::truncate(&error, cap))
+}
+
+fn run_cell_inner(
+    raw_code: &str,
+    timeout_ms: u64,
+    host: &Arc<HostContext>,
+) -> Result<String, String> {
+    let script = build_script(raw_code, host)?;
     let runtime =
         Runtime::new().map_err(|error| format!("Code Mode: failed to start JS engine: {error}"))?;
     runtime.set_memory_limit(128 * 1024 * 1024);
@@ -315,6 +379,12 @@ pub fn run_cell(raw_code: &str, timeout_ms: u64, host: Arc<HostContext>) -> Resu
     })));
 
     let state = Arc::new(Mutex::new(ExecState::default()));
+    let (done_tx, done_rx) = mpsc::channel::<HostCompletion>();
+    let cell_id = NEXT_CELL_ID.fetch_add(1, Ordering::Relaxed);
+    // Handles of the host tasks spawned for this cell. They are aborted when
+    // the cell ends, so a cell that times out or returns early does not leave
+    // shell commands or MCP calls running.
+    let host_tasks = Arc::new(Mutex::new(Vec::<tokio::task::AbortHandle>::new()));
     let context = Context::full(&runtime)
         .map_err(|error| format!("Code Mode: failed to create JS context: {error}"))?;
 
@@ -333,6 +403,30 @@ pub fn run_cell(raw_code: &str, timeout_ms: u64, host: Arc<HostContext>) -> Resu
             globals
                 .set("__omp_host", bridge)
                 .map_err(|error| format!("Code Mode: failed to register host bridge: {error}"))?;
+        }
+        {
+            let host = host.clone();
+            let done_tx = done_tx.clone();
+            let host_tasks = host_tasks.clone();
+            let start_fn = Function::new(
+                ctx.clone(),
+                move |id: u32, action: String, payload: String, critical: bool| {
+                    let host = host.clone();
+                    let done_tx = done_tx.clone();
+                    let scheduler = host.scheduler.clone();
+                    let handle = host.handle.clone();
+                    let task = handle.spawn(async move {
+                        let _slot = scheduler.acquire(cell_id, critical).await;
+                        let envelope = crate::host::dispatch_async(&action, &payload, &host).await;
+                        let _ = done_tx.send(HostCompletion { id, envelope });
+                    });
+                    host_tasks.lock().unwrap().push(task.abort_handle());
+                },
+            )
+            .map_err(|error| format!("Code Mode: failed to register async host bridge: {error}"))?;
+            globals.set("__omp_host_start", start_fn).map_err(|error| {
+                format!("Code Mode: failed to register async host bridge: {error}")
+            })?;
         }
         {
             let state = state.clone();
@@ -395,12 +489,29 @@ pub fn run_cell(raw_code: &str, timeout_ms: u64, host: Arc<HostContext>) -> Resu
             return Err(describe_js_error(&ctx, error));
         }
 
+        let settle: Function = globals
+            .get("__omp_settle")
+            .map_err(|error| format!("Code Mode: failed to load settle bridge: {error}"))?;
         loop {
-            let finished = {
-                let state = state.lock().unwrap();
-                state.done || state.error.is_some()
-            };
-            if finished {
+            if state.lock().unwrap().done {
+                break;
+            }
+            // Settle finished host calls, then run the JS jobs they queued.
+            while let Ok(done) = done_rx.try_recv() {
+                let _ = settle.call::<_, ()>((done.id, done.envelope));
+            }
+            if let Err(job_error) = ctx.drain_jobs() {
+                let message = if timed_out.load(Ordering::SeqCst) {
+                    format!("Code Mode: execution timed out after {timeout_ms} ms")
+                } else {
+                    describe_job_error(&ctx, &job_error)
+                };
+                let mut state = state.lock().unwrap();
+                state.error = Some(message);
+                state.done = true;
+                break;
+            }
+            if state.lock().unwrap().done {
                 break;
             }
             if timed_out.load(Ordering::SeqCst) || Instant::now() >= deadline {
@@ -408,17 +519,26 @@ pub fn run_cell(raw_code: &str, timeout_ms: u64, host: Arc<HostContext>) -> Resu
                     "Code Mode: execution timed out after {timeout_ms} ms"
                 ));
             }
-            match ctx.drain_jobs() {
-                Ok(()) => {}
-                Err(_) => break,
+            // Wait for the next host call to finish or for the deadline. A
+            // pending promise with no host call behind it waits for the deadline.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match done_rx.recv_timeout(remaining) {
+                Ok(done) => {
+                    let _ = settle.call::<_, ()>((done.id, done.envelope));
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "Code Mode: execution timed out after {timeout_ms} ms"
+                    ));
+                }
             }
-            // A pending promise that never settles leaves no job to run. Wait
-            // for the deadline instead of spinning.
-            std::thread::sleep(Duration::from_millis(1));
         }
         Ok(())
     });
 
+    for task in host_tasks.lock().unwrap().drain(..) {
+        task.abort();
+    }
     eval_result?;
 
     let state = state.lock().unwrap();
@@ -453,7 +573,174 @@ pub fn run_cell(raw_code: &str, timeout_ms: u64, host: Arc<HostContext>) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{is_function_expression, strip_code_fences};
+    use super::{is_function_expression, run_cell, strip_code_fences};
+    use crate::host::{DEFAULT_MAX_RESULT_CHARS, HostContext};
+    use crate::mcp_client::{Catalog, attach};
+    use crate::scheduler::{HostScheduler, max_concurrent_host_calls};
+    use rmcp::{
+        ErrorData as McpError, ServerHandler, ServiceExt,
+        handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+        model::*,
+        tool, tool_handler, tool_router,
+    };
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// A sleep-wrapped echo server. It speaks the real MCP protocol over an
+    /// in-process duplex stream, and handles each call on its own task so
+    /// calls can overlap.
+    #[derive(Clone)]
+    struct SlowEcho {
+        #[allow(dead_code)]
+        tool_router: ToolRouter<SlowEcho>,
+    }
+
+    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    struct SlowEchoArgs {
+        text: String,
+        delay_ms: Option<u64>,
+    }
+
+    #[tool_router]
+    impl SlowEcho {
+        fn new() -> Self {
+            Self {
+                tool_router: Self::tool_router(),
+            }
+        }
+
+        #[tool(description = "Echo text back after a delay.")]
+        async fn slow_echo(
+            &self,
+            Parameters(args): Parameters<SlowEchoArgs>,
+        ) -> Result<CallToolResult, McpError> {
+            let delay_ms = args.delay_ms.unwrap_or(300);
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let payload = serde_json::json!({ "echo": args.text, "delay_ms": delay_ms });
+            Ok(CallToolResult::structured(payload))
+        }
+    }
+
+    #[tool_handler]
+    impl ServerHandler for SlowEcho {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+                .with_server_info(Implementation::new("slow-echo", "1.0.0"))
+        }
+    }
+
+    async fn slow_catalog() -> Arc<Catalog> {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            if let Ok(server) = SlowEcho::new().serve(server_io).await {
+                let _ = server.waiting().await;
+            }
+        });
+        let client = ().serve(client_io).await.expect("client handshake failed");
+        let upstream = attach("slow", client).await.expect("attach failed");
+        Arc::new(Catalog {
+            servers: vec![upstream],
+            errors: Vec::new(),
+        })
+    }
+
+    fn make_host(catalog: Arc<Catalog>) -> Arc<HostContext> {
+        Arc::new(HostContext {
+            cwd: std::env::current_dir().unwrap(),
+            catalog,
+            handle: tokio::runtime::Handle::current(),
+            max_output_chars: 60_000,
+            max_result_chars: DEFAULT_MAX_RESULT_CHARS,
+            scheduler: Arc::new(HostScheduler::new(max_concurrent_host_calls())),
+        })
+    }
+
+    async fn run_in_cell(code: &str, host: Arc<HostContext>) -> Result<String, String> {
+        let code = code.to_string();
+        tokio::task::spawn_blocking(move || run_cell(&code, 10_000, host))
+            .await
+            .expect("blocking task panicked")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_upstream_calls_and_shell_run_together() {
+        let host = make_host(slow_catalog().await);
+        let started = Instant::now();
+        let output = run_in_cell(
+            r#"async () => {
+                const start = Date.now();
+                const parts = await Promise.all([
+                    slow.slow_echo({ text: "a", delay_ms: 400 }),
+                    slow.slow_echo({ text: "b", delay_ms: 400 }),
+                    slow.slow_echo({ text: "c", delay_ms: 400 }),
+                    slow.slow_echo({ text: "d", delay_ms: 400 }),
+                    sh("sleep 0.4; printf shell-ok"),
+                ]);
+                return {
+                    echoes: parts.slice(0, 4).map((part) => part.echo),
+                    shell: parts[4].stdout.trim(),
+                };
+            }"#,
+            host,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            output.contains("\"echoes\":[\"a\",\"b\",\"c\",\"d\"]"),
+            "output was: {output}"
+        );
+        assert!(
+            output.contains("\"shell\":\"shell-ok\""),
+            "output was: {output}"
+        );
+        // Five 0.4 s calls overlap up to the host-call cap (at least 4). One
+        // after another they would need about 2 s.
+        let cap = max_concurrent_host_calls();
+        assert!(
+            elapsed < Duration::from_millis(1750),
+            "four upstream calls and one shell call took {elapsed:?} with {cap} slots"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn upstream_calls_wait_for_a_host_slot_past_the_cap() {
+        let cap = max_concurrent_host_calls();
+        let total = cap + 4;
+        let host = make_host(slow_catalog().await);
+        let started = Instant::now();
+        let code = format!(
+            r#"async () => {{
+                const calls = [];
+                for (let i = 0; i < {cap}; i++) {{
+                    calls.push(slow.slow_echo({{ text: "u" + i, delay_ms: 250 }}));
+                }}
+                for (let i = 0; i < 4; i++) {{
+                    calls.push(sh("sleep 0.25; printf s"));
+                }}
+                const results = await Promise.all(calls);
+                const upstreamOk = results.slice(0, {cap}).every((r) => r.echo.startsWith("u"));
+                const shellOk = results.slice({cap}).every((r) => r.stdout === "s");
+                return {{ upstreamOk, shellOk }};
+            }}"#
+        );
+        let output = run_in_cell(&code, host).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            output.contains("\"upstreamOk\":true") && output.contains("\"shellOk\":true"),
+            "output was: {output}"
+        );
+        // `cap` + 4 calls of 0.25 s share `cap` slots: two rounds (~0.5 s).
+        // One round would mean no cap; one per call would mean no parallel calls.
+        assert!(
+            elapsed >= Duration::from_millis(450),
+            "{total} calls finished in {elapsed:?}; the {cap}-call cap did not hold"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1800),
+            "{total} calls took {elapsed:?}; expected about 0.5 s"
+        );
+    }
 
     #[test]
     fn strips_fences() {

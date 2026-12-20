@@ -38,32 +38,32 @@ fn max_concurrent_cells() -> usize {
         .unwrap_or(DEFAULT_MAX_CONCURRENT_CELLS)
 }
 
-pub const TOOL_DESCRIPTION: &str = r#"Call as `mcp__codemode_codemode -j '{"code":"async () => { ... }"}'`. Write ONE JavaScript async arrow function in `code` that does all the work and returns only the final value; do not probe first. Each call gets a fresh QuickJS sandbox (ES2023, no Node APIs, no direct network).
+pub const TOOL_DESCRIPTION: &str = r#"Call as `mcp__codemode_codemode -j '{"code":"async () => { ... }"}'`. Write ONE JavaScript async arrow function in `code` that does all the work and returns only the final value; do not probe first. Fresh QuickJS sandbox per call (ES2023, no Node APIs, no direct network).
 
-Helpers (await inside the cell):
-- `sh(cmd, {timeout_ms?, cwd?})` -> {exitCode, stdout, stderr}; a non-zero exit does not throw
+Helpers (await):
+- `sh(cmd, {timeout_ms?, cwd?})` -> {exitCode, stdout, stderr}; non-zero exit does not throw
 - `read(path)` -> text; `write(path, content)` -> {path, bytes}; `list(path)` -> [{name, kind, size?}]
-- `skills()` -> [{name, description}]; `read("skill://<name>")` -> skill text; `read("skill://<name>/<path>")` -> a file in the skill folder
-- `namespaces()` -> upstream MCP namespaces and methods; `upstreamErrors()` -> servers that failed to connect; each upstream method is `await <namespace>.<method>(args)`
-- `search(q)` / `describe(path)` -> find MCP methods and helpers; `describe` returns the JSON Schema
-- `omp.read(p)`, `omp.grep(re, opts)`, `omp.find(q, opts)`, `omp.webSearch(q, opts)` -> omp's own tools; `omp` must be on PATH
-- `console.log(...)` / `print(...)` -> captured into the output
+- `skills()` -> [{name, description}]; `read("skill://<name>[/<path>]")` -> skill text or a file in its folder
+- `namespaces()` -> upstream MCP namespaces and methods; `upstreamErrors()` -> failed servers; call upstream as `await <namespace>.<method>(args)`
+- `search(q)` / `describe(path)` -> find MCP methods and helpers (JSON Schema)
+- `omp.read(p)`, `omp.grep(re, opts)`, `omp.find(q, opts)`, `omp.webSearch(q, opts)` -> omp CLI tools (`omp` on PATH)
+- `console.log(...)` / `print(...)` -> captured in output
 
 Example:
 ```js
 async () => {
-  const found = await sh("grep -rn refreshToken src");
-  return found.stdout.split("\n").filter(Boolean).slice(0, 20);
+  const r = await sh("grep -rn refreshToken src");
+  return r.stdout.split("\n").filter(Boolean).slice(0, 20);
 }
 ```
 
-Rules: `code` is one function (`async () => { ... }`) or a body with `return`; the result is clipped at 16000 characters, so return a summary, not raw payloads; default timeout 30000 ms, max 600000 ms; helpers and MCP tools throw JavaScript errors, so catch them in code."#;
+Rules: `code` is one function (`async () => { ... }`) or a body with `return`; independent `sh`, MCP, and `omp.*` calls run in parallel with `Promise.all([...])`, but await calls that depend on each other (or edit the same files) in order; result clipped at 8000 chars, so return a summary; timeout default 30000 ms, max 600000; helpers and MCP tools throw, so catch errors."#;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct CodemodeParams {
-    /// One JavaScript async arrow function (or a body with `return`). Its return value is printed back.
+    /// One JavaScript async function (or a body with `return`).
     pub code: String,
-    /// Timeout in milliseconds for this call. Default 30000; maximum 600000.
+    /// Timeout ms (default 30000, max 600000).
     pub timeout_ms: Option<u64>,
 }
 
@@ -120,7 +120,7 @@ impl ServerHandler for CodemodeServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("omp-codemode", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Code Mode MCP server: one `codemode` tool runs model-written JavaScript against shell commands, files, omp skills, and the MCP servers configured for omp."
+                "Code Mode: one `codemode` tool runs JavaScript with shell, files, skills, and upstream MCP tools."
                     .to_string(),
             )
     }

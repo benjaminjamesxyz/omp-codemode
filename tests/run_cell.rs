@@ -23,6 +23,9 @@ fn make_host(cwd: std::path::PathBuf) -> Arc<HostContext> {
         handle: tokio::runtime::Handle::current(),
         max_output_chars: 60_000,
         max_result_chars: omp_codemode::host::DEFAULT_MAX_RESULT_CHARS,
+        scheduler: Arc::new(omp_codemode::scheduler::HostScheduler::new(
+            omp_codemode::scheduler::max_concurrent_host_calls(),
+        )),
     })
 }
 
@@ -46,7 +49,7 @@ async fn runs_shell_and_returns_value() {
     .await
     .unwrap();
     assert!(output.contains("hello-rust"), "output was: {output}");
-    assert!(output.contains("\"code\": 0"), "output was: {output}");
+    assert!(output.contains("\"code\":0"), "output was: {output}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -63,7 +66,7 @@ async fn runs_statement_body_and_logs() {
     .await
     .unwrap();
     assert!(output.starts_with("starting"), "output was: {output}");
-    assert!(output.contains("\"value\": 42"), "output was: {output}");
+    assert!(output.contains("\"value\":42"), "output was: {output}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -85,10 +88,7 @@ async fn reads_writes_and_lists_files() {
     .unwrap();
     assert!(output.contains("hi there"), "output was: {output}");
     assert!(output.contains("hello.txt"), "output was: {output}");
-    assert!(
-        output.contains("\"kind\": \"file\""),
-        "output was: {output}"
-    );
+    assert!(output.contains("\"kind\":\"file\""), "output was: {output}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -126,17 +126,14 @@ async fn chains_commands_files_and_loops_in_one_call() {
     .unwrap();
     let expected = "shell-step-1-alpha|shell-step-1-beta|shell-step-1-gamma";
     assert!(
-        output.contains(&format!("\"joined\": \"{expected}\"")),
+        output.contains(&format!("\"joined\":\"{expected}\"")),
         "output was: {output}"
     );
     assert!(
-        output.contains(&format!("\"finalText\": \"{expected}\"")),
+        output.contains(&format!("\"finalText\":\"{expected}\"")),
         "output was: {output}"
     );
-    assert!(
-        output.contains("\"savedBytes\": 55"),
-        "output was: {output}"
-    );
+    assert!(output.contains("\"savedBytes\":55"), "output was: {output}");
     assert!(output.contains("out.txt"), "output was: {output}");
     // Intermediate command output stays inside the cell; only the return value is printed.
     assert!(output.trim_start().starts_with('{'), "output was: {output}");
@@ -196,29 +193,26 @@ async fn reads_omp_skills_and_chains_them_with_other_helpers() {
     .await
     .unwrap();
 
-    assert!(output.contains("\"hasDemo\": true"), "output was: {output}");
+    assert!(output.contains("\"hasDemo\":true"), "output was: {output}");
     assert!(
-        output.contains("\"listedSkillMd\": true"),
+        output.contains("\"listedSkillMd\":true"),
         "output was: {output}"
     );
     assert!(
-        output.contains("\"token\": \"skill-step\""),
+        output.contains("\"token\":\"skill-step\""),
         "output was: {output}"
     );
     assert!(
-        output.contains("\"finalText\": \"skill-step:true\""),
+        output.contains("\"finalText\":\"skill-step:true\""),
+        "output was: {output}"
+    );
+    assert!(output.contains("\"savedBytes\":15"), "output was: {output}");
+    assert!(
+        output.contains("\"searchHasSkills\":true"),
         "output was: {output}"
     );
     assert!(
-        output.contains("\"savedBytes\": 15"),
-        "output was: {output}"
-    );
-    assert!(
-        output.contains("\"searchHasSkills\": true"),
-        "output was: {output}"
-    );
-    assert!(
-        output.contains("\"describeHasSchema\": true"),
+        output.contains("\"describeHasSchema\":true"),
         "output was: {output}"
     );
     assert!(
@@ -247,7 +241,7 @@ async fn discovers_builtins() {
     .unwrap();
     assert!(output.contains("\"sh\""), "output was: {output}");
     assert!(
-        output.contains("\"hasSchema\": true"),
+        output.contains("\"hasSchema\":true"),
         "output was: {output}"
     );
 }
@@ -433,12 +427,194 @@ async fn clips_a_large_cell_result() {
         .await
         .unwrap();
     assert!(
-        output.chars().count() < 17_000,
+        output.chars().count() < 9_000,
         "result was not clipped to the cap: {} chars",
         output.chars().count()
     );
     assert!(
         output.contains("truncated"),
         "clipped result should say so: {output}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_parallel_shell_calls_concurrently() {
+    let host = make_host(std::env::current_dir().unwrap());
+    let started = std::time::Instant::now();
+    let output = run(
+        r#"async () => {
+            const start = Date.now();
+            const results = await Promise.all([
+                sh("sleep 0.4"),
+                sh("sleep 0.4"),
+                sh("sleep 0.4"),
+            ]);
+            return { ms: Date.now() - start, codes: results.map((r) => r.exitCode) };
+        }"#,
+        host,
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert!(output.contains("\"codes\":[0,0,0]"), "output was: {output}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(1000),
+        "three 0.4 s shell calls took {elapsed:?}; they ran one after another"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeps_sequential_order_for_awaits() {
+    let host = make_host(std::env::current_dir().unwrap());
+    let output = run(
+        r#"async () => {
+            const first = await sh("printf one");
+            const second = await sh("printf two-" + first.stdout);
+            return second.stdout;
+        }"#,
+        host,
+    )
+    .await
+    .unwrap();
+    assert_eq!(output.trim(), "two-one");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_host_errors_from_async_calls() {
+    let host = make_host(std::env::current_dir().unwrap());
+    let output = run(
+        r#"async () => {
+            try {
+                await sh("true", { cwd: "no-such-dir-omp-codemode-test" });
+                return "no-error";
+            } catch (e) {
+                return String(e.message).includes("failed to start") ? "host-error" : "unexpected: " + String(e.message);
+            }
+        }"#,
+        host.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output.trim(), "host-error");
+
+    let error = run(
+        r#"async () => {
+            await Promise.all([sh("true"), Promise.reject(new Error("boom"))]);
+        }"#,
+        host,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("boom"), "error was: {error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clips_a_large_error() {
+    let host = make_host(std::env::current_dir().unwrap());
+    let error = run(r#"async () => { throw "x".repeat(100000); }"#, host)
+        .await
+        .unwrap_err();
+    assert!(
+        error.chars().count() < 9_000,
+        "error was not clipped: {} chars",
+        error.chars().count()
+    );
+    assert!(error.contains("truncated"), "error was: {error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_cancels_pending_shell_calls() {
+    let dir = std::env::temp_dir().join(format!("omp-codemode-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("marker");
+    let host = make_host(dir.clone());
+    let code = r#"async () => await sh("sleep 0.6; touch marker")"#.to_string();
+    let error = tokio::task::spawn_blocking(move || run_cell(&code, 200, host))
+        .await
+        .expect("blocking task panicked")
+        .unwrap_err();
+    assert!(error.contains("timed out"), "error was: {error}");
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert!(
+        !marker.exists(),
+        "shell command kept running after the cell timed out"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bounds_parallel_host_calls() {
+    let cap = omp_codemode::scheduler::max_concurrent_host_calls();
+    let total = cap + 4;
+    let host = make_host(std::env::current_dir().unwrap());
+    let started = std::time::Instant::now();
+    let code = format!(
+        r#"async () => {{
+            const calls = [];
+            for (let i = 0; i < {total}; i++) {{
+                calls.push(sh("sleep 0.3; printf ok"));
+            }}
+            const results = await Promise.all(calls);
+            return results.filter((r) => r.stdout === "ok").length;
+        }}"#
+    );
+    let output = run(&code, host).await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(output.trim(), total.to_string());
+    // `cap` slots run the first `cap` calls; the other 4 wait for a free slot,
+    // so the cell needs two 0.3 s rounds, not one and not one per call.
+    assert!(
+        elapsed >= std::time::Duration::from_millis(550),
+        "{total} calls finished in {elapsed:?}; the {cap}-slot limit did not hold"
+    );
+    let rounds = total.div_ceil(cap) as u64;
+    let limit = std::time::Duration::from_millis(300 * rounds + 1500);
+    assert!(
+        elapsed < limit,
+        "{total} calls took {elapsed:?}; the {cap}-slot limit is too strict"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduler_shares_slots_between_cells() {
+    // Two slots make one cell's batch fill the pool quickly.
+    let host = Arc::new(HostContext {
+        cwd: std::env::current_dir().unwrap(),
+        catalog: Arc::new(Catalog::empty()),
+        handle: tokio::runtime::Handle::current(),
+        max_output_chars: 60_000,
+        max_result_chars: omp_codemode::host::DEFAULT_MAX_RESULT_CHARS,
+        scheduler: Arc::new(omp_codemode::scheduler::HostScheduler::new(2)),
+    });
+    let batch_host = host.clone();
+    let batch = tokio::spawn(async move {
+        run(
+            r#"async () => {
+                const calls = [];
+                for (let i = 0; i < 8; i++) {
+                    calls.push(sh("sleep 0.3; printf a"));
+                }
+                const results = await Promise.all(calls);
+                return results.length;
+            }"#,
+            batch_host,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let started = std::time::Instant::now();
+    let quick = run(r#"async () => (await sh("printf b")).stdout"#, host)
+        .await
+        .unwrap();
+    let quick_elapsed = started.elapsed();
+    assert_eq!(quick.trim(), "b");
+    let batch = batch.await.unwrap().unwrap();
+    assert_eq!(batch.trim(), "8");
+    // The second cell gets a turn after one round of the batch (~0.3 s), not
+    // after all 8 calls (~1.2 s).
+    assert!(
+        quick_elapsed < std::time::Duration::from_millis(900),
+        "a single call waited {quick_elapsed:?} behind another cell's batch"
     );
 }

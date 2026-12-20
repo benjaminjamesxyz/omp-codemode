@@ -20,15 +20,12 @@
 use std::{
     env,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
 };
 
 use serde_json::Value;
+use tokio::process::Command;
 
-use crate::host::{
-    isolate_process_group, kill_process_tree, output_byte_limit, payload_str, read_pipe, truncate,
-};
+use crate::host::{ProcessError, payload_str, run_process, truncate};
 
 /// Finds the omp executable: `$OMP_CODEMODE_OMP` first, then `omp` on PATH,
 /// then `node_modules/.bin/omp` in the working directory and its parents.
@@ -179,7 +176,7 @@ pub fn build_args(action: &str, payload: &Value) -> Result<Vec<String>, String> 
 /// Runs one `omp` CLI command in `cwd` and returns its trimmed stdout. A
 /// non-zero exit, a timeout, or a missing `omp` binary returns an error string
 /// that the JavaScript helper throws.
-pub fn run(
+pub async fn run(
     cwd: &Path,
     action: &str,
     payload: &Value,
@@ -199,72 +196,33 @@ pub fn run(
     let label = format!("omp {}", args.first().cloned().unwrap_or_default());
 
     let mut cmd = Command::new(&omp);
-    cmd.args(&args)
-        .current_dir(cwd)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    isolate_process_group(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| format!("{label}: failed to start `{}`: {error}", omp.display()))?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let limit = output_byte_limit(max_output_chars);
-    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
-    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = stdout_tx.send(read_pipe(stdout_pipe, limit));
-    });
-    std::thread::spawn(move || {
-        let _ = stderr_tx.send(read_pipe(stderr_pipe, limit));
-    });
-
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    kill_process_tree(&mut child);
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(15));
+    cmd.args(&args).current_dir(cwd).env("NO_COLOR", "1");
+    let output = run_process(cmd, timeout_ms, max_output_chars)
+        .await
+        .map_err(|error| match error {
+            ProcessError::Spawn(error) => {
+                format!("{label}: failed to start `{}`: {error}", omp.display())
             }
-            Err(error) => {
-                kill_process_tree(&mut child);
-                return Err(format!("{label}: wait failed: {error}"));
-            }
-        }
-    };
-
-    let drain_timeout = if status.is_some() {
-        Duration::from_secs(5)
-    } else {
-        Duration::from_millis(500)
-    };
-    let stdout = stdout_rx.recv_timeout(drain_timeout).unwrap_or_default();
-    let stderr = stderr_rx.recv_timeout(drain_timeout).unwrap_or_default();
-    let Some(status) = status else {
+            ProcessError::Wait(error) => format!("{label}: wait failed: {error}"),
+        })?;
+    let Some(status) = output.status else {
         return Err(format!(
             "{label}: timed out after {timeout_ms} ms\nstdout:\n{}\nstderr:\n{}",
-            truncate(&stdout, max_output_chars),
-            truncate(&stderr, max_output_chars)
+            truncate(&output.stdout, max_output_chars),
+            truncate(&output.stderr, max_output_chars)
         ));
     };
     if !status.success() {
         let code = status.code().unwrap_or(-1);
-        let stdout = truncate(stdout.trim(), max_output_chars);
-        let stderr = truncate(stderr.trim(), max_output_chars);
+        let stdout = truncate(output.stdout.trim(), max_output_chars);
+        let stderr = truncate(output.stderr.trim(), max_output_chars);
         return Err(format!(
             "{label} failed (exit {code})\nstderr:\n{stderr}\nstdout:\n{stdout}"
         ));
     }
-    let text = stdout.trim_end();
+    let text = output.stdout.trim_end();
     if text.is_empty() {
-        let stderr = stderr.trim();
+        let stderr = output.stderr.trim();
         return Ok(truncate(stderr, max_output_chars));
     }
     Ok(truncate(text, max_output_chars))

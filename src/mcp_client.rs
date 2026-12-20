@@ -270,6 +270,14 @@ async fn connect_one(
             .context("MCP initialize failed")?
     };
 
+    attach(name, service).await
+}
+
+/// Lists the tools of a connected client service and builds its catalog entry.
+pub(crate) async fn attach(
+    name: &str,
+    service: RunningService<RoleClient, ()>,
+) -> Result<UpstreamServer> {
     let listed = tokio::time::timeout(
         Duration::from_millis(20_000),
         service.list_tools(Default::default()),

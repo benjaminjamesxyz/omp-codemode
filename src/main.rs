@@ -22,6 +22,7 @@ use omp_codemode::{
     config,
     host::{self, HostContext},
     mcp_client::{self, redact_url_secrets},
+    scheduler::{HostScheduler, max_concurrent_host_calls},
     server::CodemodeServer,
 };
 use rmcp::{ServiceExt, transport::stdio};
@@ -158,6 +159,7 @@ async fn main() -> Result<()> {
         handle: tokio::runtime::Handle::current(),
         max_output_chars: 60_000,
         max_result_chars: host::max_result_chars(),
+        scheduler: Arc::new(HostScheduler::new(max_concurrent_host_calls())),
     });
     let server = CodemodeServer::new(host);
 
