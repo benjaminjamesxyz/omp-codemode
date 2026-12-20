@@ -55,10 +55,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # musl targets are not built: rquickjs-sys compiles the QuickJS C
+          # sources, which call the FORTIFY (_chk) printf family that glibc
+          # provides and musl does not, so the link fails.
           - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-22.04,   target: x86_64-unknown-linux-musl }
           - { os: ubuntu-22.04,   target: aarch64-unknown-linux-gnu,  cross: true }
-          - { os: ubuntu-22.04,   target: aarch64-unknown-linux-musl, cross: true }
           - { os: macos-latest,   target: aarch64-apple-darwin }
           - { os: macos-latest,   target: x86_64-apple-darwin }
     steps:
@@ -87,11 +88,11 @@ jobs:
         shell: bash
         run: |
           bin=target/${{ matrix.target }}/release/${{ env.CRATE_NAME }}
+          version="${{ needs.check-version.outputs.version }}"
           cp "$bin" "$CRATE_NAME"
-          cp LICENSE README.md CHANGELOG.md .
-          tar czf "${{ env.CRATE_NAME }}-${{ needs.check-version.outputs.version }}-${{ matrix.target }}.tar.gz" \
+          tar czf "${{ env.CRATE_NAME }}-$version-${{ matrix.target }}.tar.gz" \
             "$CRATE_NAME" LICENSE README.md CHANGELOG.md
-          shasum -a 256 "${{ env.CRATE_NAME }}-${{ needs.check-version.outputs.version }}-${{ matrix.target }}.tar.gz" \
+          shasum -a 256 "${{ env.CRATE_NAME }}-$version-${{ matrix.target }}.tar.gz" \
             >> checksums-sha256.txt
       - uses: actions/upload-artifact@v4
         with:
