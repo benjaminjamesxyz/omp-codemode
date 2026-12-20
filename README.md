@@ -135,7 +135,7 @@ Inside the cell:
 | `await read(path)` | UTF-8 text of a file. Also accepts `skill://<name>` and `skill://<name>/<path>`. |
 | `await write(path, content)` | `{ path, bytes }` (creates parent folders). |
 | `await list(path)` | `[{ name, kind, size? }]`, sorted by name. Also accepts `skill://<name>`. |
-| `await skills()` | `[{ name, description }]` for omp skills found on disk. |
+| `await skills()` | `[{ name, description }]` for omp skills found on disk; descriptions are trimmed to 120 characters — read the full one with `read("skill://<name>")`. |
 | `await omp.read(path)` | Runs omp's read tool through the omp CLI. Accepts files, `:sel` selectors, URLs, archives, and `skill://` URIs. |
 | `await omp.grep(pattern, { path?, glob?, limit?, context?, files?, count?, no_gitignore? })` | Runs `omp grep` and returns the matches as text. |
 | `await omp.find(query, { path?, keyword?, hidden?, json?, offline?, quiet? })` | Runs `omp find` (semantic search). |

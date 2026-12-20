@@ -38,7 +38,16 @@ fn max_concurrent_cells() -> usize {
         .unwrap_or(DEFAULT_MAX_CONCURRENT_CELLS)
 }
 
-pub const TOOL_DESCRIPTION: &str = r#"Call as `mcp__codemode_codemode -j '{"code":"async () => { ... }"}'`. Code Mode for omp: use this single tool for tool work. Write ONE JavaScript async arrow function in `code` that calls connectors, loops or filters results, and returns only the final value. The function runs in an embedded QuickJS sandbox (fresh state per call, ES2023, no Node APIs or direct network).
+pub const TOOL_DESCRIPTION: &str = r#"Call as `mcp__codemode_codemode -j '{"code":"async () => { ... }"}'`. Write ONE JavaScript async arrow function in `code` that does all the work and returns only the final value; do not probe first. Each call gets a fresh QuickJS sandbox (ES2023, no Node APIs, no direct network).
+
+Helpers (await inside the cell):
+- `sh(cmd, {timeout_ms?, cwd?})` -> {exitCode, stdout, stderr}; a non-zero exit does not throw
+- `read(path)` -> text; `write(path, content)` -> {path, bytes}; `list(path)` -> [{name, kind, size?}]
+- `skills()` -> [{name, description}]; `read("skill://<name>")` -> skill text; `read("skill://<name>/<path>")` -> a file in the skill folder
+- `namespaces()` -> upstream MCP namespaces and methods; `upstreamErrors()` -> servers that failed to connect; each upstream method is `await <namespace>.<method>(args)`
+- `search(q)` / `describe(path)` -> find MCP methods and helpers; `describe` returns the JSON Schema
+- `omp.read(p)`, `omp.grep(re, opts)`, `omp.find(q, opts)`, `omp.webSearch(q, opts)` -> omp's own tools; `omp` must be on PATH
+- `console.log(...)` / `print(...)` -> captured into the output
 
 Example:
 ```js
@@ -48,20 +57,7 @@ async () => {
 }
 ```
 
-Available inside the cell:
-- `await sh(command, { timeout_ms?, cwd? })` runs a shell command and returns `{ exitCode, stdout, stderr }`. Relative paths use the working directory. A non-zero exit does not throw; check `exitCode`. Very large output is cut and ends with a truncation marker.
-- `await read(path)` returns a UTF-8 text file. `await write(path, content)` returns `{ path, bytes }`. `await list(path)` returns `[{ name, kind, size? }]`.
-- omp skills: `await skills()` lists skills as `[{ name, description }]`. `await read("skill://<name>")` returns a skill's SKILL.md text and `await read("skill://<name>/<path>")` reads a file inside the skill folder. If a skill matches the task, read it in the same cell and follow it there.
-- Upstream MCP servers are exposed as globals automatically: every stdio or HTTP server in omp's own MCP config files (except this Code Mode server) becomes a namespace. Each method is `await <namespace>.<method>(args)` and returns structured content, text, or throws on error. Call `await namespaces()` for the namespace and method names, and `await upstreamErrors()` for servers that failed to connect.
-- omp tools through the omp CLI: `await omp.read(path)` runs omp's read tool (files, `:sel` selectors, URLs, archives, `skill://`). `await omp.grep(pattern, { path?, glob?, limit?, context?, files?, count?, no_gitignore? })`, `await omp.find(query, { path?, keyword?, offline? })`, and `await omp.webSearch(query, { limit?, recency?, compact? })` run omp's grep, find, and web search commands. They need `omp` on PATH (or `OMP_CODEMODE_OMP`). Session-only tools (`task`, `todo`, `ask`) cannot be called from inside a cell.
-- Discovery: `await search(query)` finds MCP methods and helpers, and `await describe(path)` returns the description and JSON Schema for `namespace.method` or a helper name. Use them before calling unfamiliar methods.
-- `console.log(...)` and `print(...)` capture text into the returned output. The function's returned value is printed as text or pretty JSON.
-
-Rules:
-- Put the whole plan in one function: use loops and branches, keep intermediate data in code, and return a small final value. The result is clipped at 16000 characters, so return a summary, not raw payloads.
-- `code` must be one function (`async () => { ... }`) or a body with `return`.
-- Pass `timeout_ms` for slow work. The default is 30000 ms; the maximum is 600000 ms.
-- MCP tools and helpers throw JavaScript errors on failure; catch them in code if you want to handle the failure."#;
+Rules: `code` is one function (`async () => { ... }`) or a body with `return`; the result is clipped at 16000 characters, so return a summary, not raw payloads; default timeout 30000 ms, max 600000 ms; helpers and MCP tools throw JavaScript errors, so catch them in code."#;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct CodemodeParams {

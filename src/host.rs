@@ -602,10 +602,21 @@ fn describe(host: &HostContext, payload: &Value) -> Result<Value, String> {
 }
 
 fn skills_list(host: &HostContext) -> Value {
+    // The listing stays small: the full text of a skill is one `read` away, so
+    // long descriptions would only bloat the model's context.
+    const MAX_DESCRIPTION_CHARS: usize = 120;
     Value::Array(
         crate::skills::discover(&host.cwd)
             .into_iter()
-            .map(|skill| json!({ "name": skill.name, "description": skill.description }))
+            .map(|skill| {
+                let description = if skill.description.chars().count() > MAX_DESCRIPTION_CHARS {
+                    let head: String = skill.description.chars().take(MAX_DESCRIPTION_CHARS - 1).collect();
+                    format!("{head}…")
+                } else {
+                    skill.description.clone()
+                };
+                json!({ "name": skill.name, "description": description })
+            })
             .collect(),
     )
 }
