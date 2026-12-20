@@ -9,3 +9,4 @@
 - omp skill discovery, collision naming, Agent Plugins standard packages, Claude marketplace plugins, and `skill://` reads confined to the skill folder.
 - Limits: bounded process output and log capture, process-group kill on `sh` timeout, cell concurrency limit, redacted URL secrets on every log line written to stderr.
 - Licensed under the GNU General Public License version 2 only.
+- Community docs: `CONTRIBUTING.md`, `SECURITY.md`, bug and feature issue forms, and a pull request template.

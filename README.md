@@ -1,5 +1,9 @@
 # omp-codemode (Rust)
 
+[![CI](https://github.com/benjaminjamesxyz/omp-codemode/actions/workflows/ci.yml/badge.svg)](https://github.com/benjaminjamesxyz/omp-codemode/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/omp-codemode.svg)](https://crates.io/crates/omp-codemode)
+[![license](https://img.shields.io/crates/l/omp-codemode.svg)](https://github.com/benjaminjamesxyz/omp-codemode/blob/main/LICENSE)
+
 Code Mode for the [omp](https://github.com/can1357/oh-my-pi) coding agent, written in Rust (MSRV 1.89, tested on stable 1.100.1).
 
 omp loads extensions only from TypeScript/JavaScript, so the Rust build runs as a **standalone MCP server** that omp starts from its MCP config. The server exposes one tool, `codemode` (omp shows it as `mcp__codemode_codemode`). The model writes one JavaScript async function per call; the server runs it in an embedded QuickJS sandbox and gives that code access to:
@@ -209,10 +213,12 @@ cargo test
 
 - Unit tests cover name sanitizing, config/env expansion, code fence stripping, function-vs-body detection, and skill discovery/frontmatter parsing.
 - Integration tests (`tests/run_cell.rs`) run real cells: shell, files, skills, discovery, errors, timeouts, and one cell that chains several commands, a loop, and file helpers.
+- `tests/redact_logs.rs` runs the server as a child process and checks that URL secrets never reach stderr.
 
 ## Layout
 
 - `src/main.rs` — CLI, config, startup, MCP stdio serve.
+- `src/lib.rs` — crate root; the modules shared by the binary and the tests.
 - `src/server.rs` — `CodemodeServer` with the `codemode` tool and its description.
 - `src/exec.rs` — QuickJS runtime, host bridge, prelude, code normalization.
 - `src/host.rs` — `sh`, `read`, `write`, `list`, upstream MCP calls, `search`, `describe`, `namespaces`, `skills`, omp CLI helpers.
@@ -225,6 +231,13 @@ cargo test
 - `src/mcp_client.rs` — connects upstream stdio and Streamable HTTP MCP servers and builds the tool catalog.
 - `src/config.rs` — config loading (omp native, Claude, Codex, and root MCP files plus the optional explicit file), enable/disable lists, self-entry skipping, and env expansion.
 - `src/sanitize.rs` — JavaScript identifier sanitizing.
+- `tests/` — integration tests (`run_cell.rs`, `redact_logs.rs`).
+
+## Contributing
+
+Development workflow and pull request checklist: [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Report a vulnerability privately: [SECURITY.md](SECURITY.md). Issues and feature requests: [the tracker](https://github.com/benjaminjamesxyz/omp-codemode/issues).
 
 ## License
 

@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest a helper, a limit change, or a new capability
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The task the model needs to complete, and what it cannot do today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: The helper, option, or behaviour you would add.
+      render: text
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you tried
+      render: text

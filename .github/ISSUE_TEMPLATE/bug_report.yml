@@ -1,0 +1,46 @@
+name: Bug report
+description: Something does not work as documented
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please do not use this form for security issues — see `SECURITY.md`.
+  - type: input
+    id: codemode-version
+    attributes:
+      label: omp-codemode version
+      description: Output of `omp-codemode --version`
+      placeholder: "omp-codemode 0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: omp-version
+    attributes:
+      label: omp version
+      description: Output of `omp --version`
+      placeholder: "omp/19.8.4"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: The cell code, the config, or the commands that reproduce it
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant stderr output
+      description: URL secrets are redacted, but check the text before pasting
+      render: text
