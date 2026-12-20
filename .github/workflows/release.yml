@@ -93,13 +93,13 @@ jobs:
           tar czf "${{ env.CRATE_NAME }}-$version-${{ matrix.target }}.tar.gz" \
             "$CRATE_NAME" LICENSE README.md CHANGELOG.md
           shasum -a 256 "${{ env.CRATE_NAME }}-$version-${{ matrix.target }}.tar.gz" \
-            >> checksums-sha256.txt
+            > "checksums-${{ matrix.target }}.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
           path: |
             *.tar.gz
-            checksums-sha256.txt
+            checksums-${{ matrix.target }}.txt
           if-no-files-found: error
 
   # 3. Create the GitHub release with all artifacts.
@@ -112,9 +112,7 @@ jobs:
           path: artifacts
           merge-multiple: true
       - name: Merge checksums
-        run: cat artifacts/*/checksums-sha256.txt | sort -k2 > SHA256SUMS
-      - name: Run the collected test suite against the tag
-        run: echo "tests already green in CI on this commit"
+        run: cat artifacts/*/checksums-*.txt | sort -k2 > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.check-version.outputs.version }}
